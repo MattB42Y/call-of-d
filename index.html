@@ -1,0 +1,186 @@
+<!DOCTYPE html>
+<html lang="en"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1">
+<title>Dragon Realms</title>
+<link href="https://fonts.googleapis.com/css2?family=Cinzel:wght@600;800&family=Figtree:wght@400;600&display=swap" rel="stylesheet">
+<style>
+:root{--bg:#0a0f1c;--p:#121a2f;--ln:#2b3a63;--gold:#f0b94a;--ember:#e5533d;--t:#ece7d8;--m:#8d97b5}
+*{box-sizing:border-box}
+body{margin:0;background:var(--bg);color:var(--t);font:14px Figtree,system-ui,sans-serif;overflow:hidden;height:100vh}
+canvas{display:block;width:100vw;height:100vh;touch-action:none;cursor:grab}
+h1,b.h{font-family:Cinzel,serif}
+.box{position:fixed;background:rgba(18,26,47,.93);border:1px solid var(--ln);border-radius:8px;padding:10px}
+#top{top:8px;left:8px;right:8px;display:flex;gap:14px;flex-wrap:wrap;align-items:center}
+#top span{white-space:nowrap}
+#info{left:8px;bottom:8px;width:310px;max-height:52vh;overflow:auto}
+#chat{right:8px;bottom:8px;width:280px}
+#log{height:120px;overflow:auto;font-size:12px;margin-bottom:6px}
+#log i{color:var(--gold);font-style:normal}
+.row{display:flex;align-items:center;gap:8px;margin:6px 0}
+.row button{margin-left:auto}
+button{background:#22305a;color:var(--t);border:1px solid var(--ln);border-radius:6px;padding:6px 10px;font:inherit;cursor:pointer}
+button:hover{background:#2c3d72}button:disabled{opacity:.4;cursor:default}
+button.go{background:var(--ember);border-color:#ff7a63;font-weight:600}
+input[type=text]{width:100%;background:#0b1224;border:1px solid var(--ln);border-radius:6px;color:var(--t);padding:6px 8px;font:inherit}
+input[type=range]{width:100%}
+small{color:var(--m)}
+#toast{position:fixed;top:56px;left:50%;transform:translateX(-50%);background:var(--gold);color:#201400;padding:8px 14px;border-radius:6px;font-weight:600;opacity:0;transition:opacity .25s;pointer-events:none;z-index:9}
+#join{position:fixed;inset:0;background:rgba(5,8,16,.92);display:none;place-items:center;z-index:10}
+#join div{width:340px;display:grid;gap:10px;text-align:center}
+#join h1{font-size:40px;margin:0;color:var(--gold);letter-spacing:.02em}
+#zm{position:fixed;right:8px;top:64px;display:grid;gap:6px}
+@media(max-width:700px){#chat{display:none}#info{width:calc(100vw - 16px)}}
+</style></head><body>
+<canvas id="c"></canvas>
+<div id="top" class="box"></div>
+<div id="zm"><button onclick="zoom(1.25)">＋</button><button onclick="zoom(.8)">−</button></div>
+<div id="info" class="box"></div>
+<div id="chat" class="box"><div id="log"></div><input type="text" id="msg" placeholder="Message the realm…" maxlength="120"></div>
+<div id="toast"></div>
+<div id="join"><div>
+  <h1>Dragon Realms</h1>
+  <small>Build a keep, train troops, gather resources and bring down dragons with every other player on the map.</small>
+  <input type="text" id="jn" placeholder="Lord name" maxlength="14">
+  <input type="text" id="jt" placeholder="Alliance tag (optional)" maxlength="4">
+  <button class="go" onclick="doJoin()">Found my keep</button>
+</div></div>
+
+<script>
+/* ===== SET YOUR SERVER URL (wss://...) after deploying server.js ===== */
+const SERVER=(location.hostname==='localhost'||location.protocol==='file:')?'ws://localhost:8080':'wss://call-of-d.onrender.com';
+  
+const N=48,T=56,CAP=30000;
+const R=[['f','🌾','Farm'],['w','🪵','Lumber camp'],['s','🪨','Quarry'],['g','🪙','Gold mine']];
+const E={f:'🌾',w:'🪵',s:'🪨',g:'🪙'},RN={f:'Food',w:'Wood',s:'Stone',g:'Gold'};
+let off=0;const $=s=>document.querySelector(s),now=()=>Date.now()+off;
+
+/* deterministic world: every client derives the same map from coordinates */
+const H=(x,y)=>{let h=Math.imul(x+1,374761393)^Math.imul(y+7,668265263);h=Math.imul(h^h>>>13,1274126177);return((h^h>>>16)>>>0)/4294967296};
+function tile(x,y){const h=H(x,y),l=1+Math.floor(H(y+99,x+13)*5);
+  if(h<.06)return{t:'node',r:'fwsg'[Math.floor(H(x*3,y*7)*4)],l};
+  if(h<.08)return{t:'lair',l};
+  return{t:'grass'}}
+const lairMax=l=>4000*l*l;
+function lair(key,l){const t=now(),rec=S.lairs[key],max=lairMax(l);
+  if(!rec||(rec.hp<=0&&rec.until<=t))return{hp:max,max,dead:0};
+  return{hp:Math.max(0,rec.hp),max,dead:rec.hp<=0}}
+
+/* ===== state ===== */
+let uid,sel=null,sendN=10,S={players:{},marches:{},lairs:{},taken:{},chat:{}};
+const M=()=>S.players[uid];
+const seen=new Set(),warned=new Set();
+function toast(t){const e=$('#toast');e.textContent=t;e.style.opacity=1;clearTimeout(toast.h);toast.h=setTimeout(()=>e.style.opacity=0,2600)}
+const rate=(p,r)=>1+1.5*p.b[r];
+function settle(p){const dt=(now()-p.t)/1000;for(const[r]of R)p[r]=Math.min(CAP,p[r]+dt*rate(p,r));p.t=now()}
+const live=(p,r)=>Math.floor(Math.min(CAP,p[r]+rate(p,r)*(now()-p.t)/1000));
+const tcap=p=>200+300*p.b.k;
+
+/* ===== network: the server owns every rule; this client only sends intents ===== */
+let ws,online=0,first=true,needCenter=false;
+const SK='dr_secret'+location.search;
+let secret=localStorage.getItem(SK);
+if(!secret){secret=(crypto.randomUUID?crypto.randomUUID()+crypto.randomUUID():Math.random().toString(36).repeat(4));localStorage.setItem(SK,secret)}
+const out=o=>ws&&ws.readyState===1&&ws.send(JSON.stringify(o));
+function connect(){
+  ws=new WebSocket(SERVER);
+  ws.onopen=()=>{online=1;out({t:'hello',s:secret})};
+  ws.onmessage=e=>{const d=JSON.parse(e.data);
+    if(d.t==='welcome')uid=d.id;
+    else if(d.t==='msg')toast(d.m);
+    else if(d.t==='state'){off=d.now-Date.now();S={players:{},marches:{},lairs:{},taken:{},chat:{},...d.s};
+      if(first){first=false;if(M())centerOn(M().x,M().y);else{showJoin();centerOn(N/2,N/2)}}
+      if(needCenter&&M()){needCenter=false;centerOn(M().x,M().y)}
+      renderChat()}};
+  ws.onclose=()=>{online=0;setTimeout(connect,2000)};
+}
+const upCost=l=>Math.round(150*l*1.5**l);
+const up=r=>out({t:'up',r});
+const train=n=>out({t:'train',n});
+const go=kind=>{const p=M();out({t:'march',k:kind,tx:sel[0],ty:sel[1],n:Math.min(sendN,p.troops)})};
+const say=m=>out({t:'chat',m});
+const showJoin=()=>{$('#join').style.display='grid'};
+function doJoin(){out({t:'join',name:$('#jn').value,tag:$('#jt').value});$('#join').style.display='none';needCenter=true}
+
+/* ===== canvas ===== */
+const cv=$('#c'),c2=cv.getContext('2d'),dpr=devicePixelRatio||1;let cam={x:0,y:0,z:1};
+const sz=()=>T*cam.z;
+function rs(){cv.width=innerWidth*dpr;cv.height=innerHeight*dpr}addEventListener('resize',rs);rs();
+function clampCam(){const s=sz();cam.x=Math.max(-100,Math.min(N*s-innerWidth+100,cam.x));cam.y=Math.max(-100,Math.min(N*s-innerHeight+100,cam.y))}
+function centerOn(x,y){const s=sz();cam.x=(x+.5)*s-innerWidth/2;cam.y=(y+.5)*s-innerHeight/2;clampCam()}
+function zoom(f,cx=innerWidth/2,cy=innerHeight/2){const o=sz();cam.z=Math.min(2,Math.max(.4,cam.z*f));const n=sz();cam.x=(cam.x+cx)*n/o-cx;cam.y=(cam.y+cy)*n/o-cy;clampCam()}
+const emo=(e,px,py,k)=>{const s=sz();c2.font=`${s*k}px serif`;c2.fillText(e,px+s/2,py+s/2)};
+
+function draw(){
+  const t=now(),s=sz(),me=M();
+  c2.setTransform(dpr,0,0,dpr,0,0);c2.fillStyle='#060912';c2.fillRect(0,0,innerWidth,innerHeight);
+  const x0=Math.max(0,Math.floor(cam.x/s)),y0=Math.max(0,Math.floor(cam.y/s)),x1=Math.min(N-1,Math.floor((cam.x+innerWidth)/s)),y1=Math.min(N-1,Math.floor((cam.y+innerHeight)/s));
+  c2.textAlign='center';c2.textBaseline='middle';
+  for(let j=y0;j<=y1;j++)for(let i=x0;i<=x1;i++){
+    const px=i*s-cam.x,py=j*s-cam.y,tl=tile(i,j);
+    c2.fillStyle=`hsl(${105+(H(i,j)*30|0)} 30% ${19+H(j,i)*7}%)`;c2.fillRect(px,py,s-1,s-1);
+    if(tl.t==='node'){const d=S.taken[i+','+j];c2.globalAlpha=d&&d.until>t?.25:1;emo(E[tl.r],px,py,.6);c2.globalAlpha=1;
+      c2.fillStyle='#ffffffaa';c2.font=`${s*.2}px Figtree`;c2.fillText('L'+tl.l,px+s*.82,py+s*.15)}
+    if(tl.t==='lair'){const k=lair(i+','+j,tl.l);c2.globalAlpha=k.dead?.25:1;emo('🐉',px,py,.75);c2.globalAlpha=1;
+      c2.fillStyle='#000a';c2.fillRect(px+s*.1,py+s*.86,s*.8,s*.08);c2.fillStyle='#e5533d';c2.fillRect(px+s*.1,py+s*.86,s*.8*k.hp/k.max,s*.08);
+      c2.fillStyle='#ffffffcc';c2.font=`${s*.2}px Figtree`;c2.fillText('L'+tl.l,px+s*.82,py+s*.15)}
+  }
+  for(const id in S.marches){const m=S.marches[id],a=m.ret?[m.tx,m.ty]:[m.fx,m.fy],b=m.ret?[m.fx,m.fy]:[m.tx,m.ty],f=Math.min(1,Math.max(0,(t-m.t0)/(m.t1-m.t0)));
+    const ax=(a[0]+.5)*s-cam.x,ay=(a[1]+.5)*s-cam.y,bx=(b[0]+.5)*s-cam.x,by=(b[1]+.5)*s-cam.y;
+    c2.strokeStyle=m.u===uid?'#f0b94a99':'#e5533d99';c2.setLineDash([6,6]);c2.lineWidth=2;c2.beginPath();c2.moveTo(ax,ay);c2.lineTo(bx,by);c2.stroke();c2.setLineDash([]);
+    c2.font=`${s*.45}px serif`;c2.fillText(m.ret?'🎒':'⚔️',ax+(bx-ax)*f,ay+(by-ay)*f)}
+  for(const id in S.players){const p=S.players[id],px=p.x*s-cam.x,py=p.y*s-cam.y;
+    if(p.x<x0-1||p.x>x1+1||p.y<y0-1||p.y>y1+1)continue;
+    c2.strokeStyle=id===uid?'#f0b94a':'#8d97b5';c2.lineWidth=2;c2.strokeRect(px+2,py+2,s-5,s-5);
+    emo('🏰',px,py,.75);if(p.shield>t)emo('🛡️',px+s*.3,py+s*.3,.3);
+    c2.font=`600 ${Math.max(10,s*.2)}px Figtree`;c2.fillStyle='#fff';c2.fillText((p.tag?`[${p.tag}] `:'')+p.name,px+s/2,py-s*.1)}
+  if(sel){c2.strokeStyle='#fff';c2.lineWidth=2;c2.strokeRect(sel[0]*s-cam.x,sel[1]*s-cam.y,s-1,s-1)}
+  requestAnimationFrame(draw);
+}
+
+let dr=null;
+cv.onpointerdown=e=>{dr={x:e.clientX,y:e.clientY,cx:cam.x,cy:cam.y,m:0};cv.setPointerCapture(e.pointerId)};
+cv.onpointermove=e=>{if(!dr)return;const dx=e.clientX-dr.x,dy=e.clientY-dr.y;if(Math.abs(dx)+Math.abs(dy)>6)dr.m=1;if(dr.m){cam.x=dr.cx-dx;cam.y=dr.cy-dy;clampCam()}};
+cv.onpointerup=e=>{if(dr&&!dr.m){const s=sz(),x=Math.floor((e.clientX+cam.x)/s),y=Math.floor((e.clientY+cam.y)/s);sel=(x<0||y<0||x>=N||y>=N)?null:[x,y];info()}dr=null};
+cv.onwheel=e=>{e.preventDefault();zoom(e.deltaY<0?1.12:.89,e.clientX,e.clientY)};
+
+/* ===== UI ===== */
+let lastHTML='';
+function cityHTML(p){
+  return `<b class="h">🏰 ${p.name}</b> <small>${p.troops}/${tcap(p)} troops at home</small>
+  ${R.map(([r,e,n])=>`<div class="row">${e} ${n} Lv${p.b[r]} <small>+${rate(p,r).toFixed(1)}/s</small><button onclick="up('${r}')">${upCost(p.b[r])}🪵🪨</button></div>`).join('')}
+  <div class="row">⚔️ Barracks Lv${p.b.k}<button onclick="up('k')">${upCost(p.b.k)}🪵🪨</button></div>
+  <div class="row">Train troops <small>5🌾 3🪙 each</small><button onclick="train(10)">+10</button><button onclick="train(50)" style="margin-left:0">+50</button></div>`;
+}
+function slider(p,verb,kind,tu,tx,ty){
+  if(p.troops<1)return '<small>No troops at home. Train some in your keep.</small>';
+  const d=Math.hypot(tx-p.x,ty-p.y),n=Math.min(sendN,p.troops);
+  return `<div class="row"><input type="range" min="1" max="${p.troops}" value="${n}" oninput="sendN=+this.value;$('#nv').textContent=sendN"><b id="nv">${n}</b></div>
+  <div class="row"><small>~${Math.max(3,Math.round(d*1.5))}s each way</small><button class="go" onclick="go('${kind}','${tu||''}')">${verb}</button></div>`;
+}
+function info(){
+  const p=M();if(!p)return;let h;
+  if(!sel)h=cityHTML(p);
+  else{const[x,y]=sel,tl=tile(x,y),pl=Object.values(S.players).find(q=>q.x===x&&q.y===y);
+    if(pl&&pl.id===uid)h=cityHTML(p);
+    else if(pl){const sh=pl.shield>now();h=`<b class="h">🏰 ${pl.tag?`[${pl.tag}] `:''}${pl.name}</b><br><small>Army ~${pl.troops} · ${sh?'🛡️ under newbie shield':'open to attack'}</small>`+(sh?'':slider(p,'Attack keep','city',pl.id,x,y))}
+    else if(tl.t==='node'){const d=S.taken[x+','+y],cd=d&&d.until>now();h=`<b class="h">${E[tl.r]} ${RN[tl.r]} node · Lv${tl.l}</b><br><small>${cd?'Depleted — regrows shortly':'Ready to harvest'}</small>`+(cd?'':slider(p,'Gather','gather','',x,y))}
+    else if(tl.t==='lair'){const k=lair(x+','+y,tl.l);h=`<b class="h">🐉 Dragon · Lv${tl.l}</b><br><small>${k.dead?'Slain — respawning':`HP ${k.hp} / ${k.max}`} · every player's damage stacks</small>`+(k.dead?'':slider(p,'Attack dragon','dragon','',x,y))}
+    else h=`<small>Wilderness (${x},${y})</small><br><button onclick="sel=null;info()">Back to my keep</button>`}
+  if(h!==lastHTML){$('#info').innerHTML=h;lastHTML=h}
+}
+function hud(){
+  const p=M();if(!p)return;
+  $('#top').innerHTML=`<b class="h" style="color:var(--gold)">Dragon Realms</b>`+R.map(([r,e])=>`<span>${e} ${live(p,r)}</span>`).join('')+
+   `<span>⚔️ ${p.troops} home</span><span>🚩 ${Object.values(S.marches).filter(m=>m.u===uid).length}/3</span><span>👥 ${Object.keys(S.players).length} lords</span>
+   <button onclick="sel=null;centerOn(M().x,M().y);info()">My keep</button><small>${online?'● Live':'Reconnecting…'}</small>`;
+}
+function renderChat(){
+  const l=Object.values(S.chat).sort((a,b)=>a.t-b.t).slice(-30);
+  $('#log').innerHTML=l.map(c=>`<div>${c.sys?'<i>⚔ '+c.m+'</i>':`<b>${c.n}</b>: ${c.m}`}</div>`.replace(/</g,m=>m)).join('');
+  $('#log').scrollTop=1e9;
+}
+$('#msg').onkeydown=e=>{if(e.key==='Enter'&&e.target.value.trim()&&M()){say(e.target.value.trim().replace(/[<>&]/g,''));e.target.value=''}};
+
+/* ===== boot ===== */
+connect();draw();setInterval(()=>{hud();info()},300);
+</script></body></html>
